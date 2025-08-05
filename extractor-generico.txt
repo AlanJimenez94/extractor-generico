@@ -1,0 +1,301 @@
+REPORT zread_json_basic.
+
+PARAMETERS: p_json   TYPE rlgrap-filename LOWER CASE DEFAULT '/tmp/ejemplo.json',
+            p_dest   TYPE rlgrap-filename DEFAULT '/home/interfaces/mmredes/stockdown/out/',
+            prefijo  TYPE string DEFAULT 'Neogistica_'.
+
+TYPES: BEGIN OF aline,
+         line TYPE string,
+       END OF aline.
+
+DATA: line          TYPE string,
+      lt_lines      TYPE STANDARD TABLE OF string,
+      lv_json_line  TYPE string,
+      lv_tabname    TYPE string,
+      lv_fields     TYPE string,
+      lv_where      TYPE string,
+      lt_dataout    TYPE STANDARD TABLE OF aline,
+      lv_row        TYPE aline.
+
+START-OF-SELECTION.
+
+  IF p_json IS INITIAL.
+    WRITE: / 'Debe especificar la ruta completa del archivo JSON'.
+    EXIT.
+  ENDIF.
+
+  OPEN DATASET p_json FOR INPUT IN TEXT MODE ENCODING DEFAULT.
+  IF sy-subrc <> 0.
+    WRITE: / 'No se pudo abrir el archivo:', p_json.
+    EXIT.
+  ENDIF.
+
+  DO.
+    READ DATASET p_json INTO line.
+    IF sy-subrc <> 0.
+      EXIT.
+    ENDIF.
+    APPEND line TO lt_lines.
+  ENDDO.
+
+  CLOSE DATASET p_json.
+
+  LOOP AT lt_lines INTO lv_json_line.
+
+    REPLACE ALL OCCURRENCES OF '#' IN lv_json_line WITH ''.
+    CONDENSE lv_json_line.
+
+    PERFORM parsear_json_tabla
+      USING lv_json_line
+      CHANGING lv_tabname lv_fields lv_where.
+
+    IF lv_tabname IS NOT INITIAL.
+
+      REFRESH lt_dataout.
+
+      DATA: lr_cx_sql   TYPE REF TO cx_sy_dynamic_osql_semantics,
+            lr_cx_root  TYPE REF TO cx_root,
+            l_c_message TYPE string.
+
+      TRY.
+          PERFORM ejecutar_select_dinamico USING lv_tabname lv_fields lv_where CHANGING lt_dataout.
+        CATCH cx_sy_dynamic_osql_semantics INTO lr_cx_sql.
+          l_c_message = lr_cx_sql->if_message~get_longtext( ).
+          MESSAGE l_c_message TYPE 'E'.
+        CATCH cx_root INTO lr_cx_root.
+          l_c_message = lr_cx_root->if_message~get_longtext( ).
+          MESSAGE l_c_message TYPE 'E'.
+      ENDTRY.
+
+    ENDIF.
+
+  ENDLOOP.
+
+*---------------------------------------------------------------------*
+* FORM parsear_json_tabla
+*---------------------------------------------------------------------*
+FORM parsear_json_tabla
+  USING    i_json_line TYPE string
+  CHANGING c_tabname   TYPE string
+           c_fields    TYPE string
+           c_where     TYPE string.
+
+  DATA: lt_parts      TYPE STANDARD TABLE OF string,
+        lv_part       TYPE string,
+        lv_idx        TYPE i,
+        lv_target_idx TYPE i,
+        lv_value      TYPE string.
+
+  CLEAR: c_tabname, c_fields, c_where.
+
+  SPLIT i_json_line AT '"' INTO TABLE lt_parts.
+
+  LOOP AT lt_parts INTO lv_part.
+    lv_idx = sy-tabix.
+    CONDENSE lv_part.
+
+    IF lv_part = 'name'.
+      lv_target_idx = lv_idx + 2.
+      READ TABLE lt_parts INDEX lv_target_idx INTO lv_value.
+      IF sy-subrc = 0.
+        c_tabname = lv_value.
+      ENDIF.
+    ELSEIF lv_part = 'fields'.
+      lv_target_idx = lv_idx + 2.
+      READ TABLE lt_parts INDEX lv_target_idx INTO lv_value.
+      IF sy-subrc = 0.
+        c_fields = lv_value.
+      ENDIF.
+    ELSEIF lv_part = 'where'.
+      lv_target_idx = lv_idx + 2.
+      READ TABLE lt_parts INDEX lv_target_idx INTO lv_value.
+      IF sy-subrc = 0.
+        c_where = lv_value.
+      ENDIF.
+    ENDIF.
+  ENDLOOP.
+
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* FORM ejecutar_select_dinamico
+*---------------------------------------------------------------------*
+FORM ejecutar_select_dinamico
+  USING    p_tabname  TYPE string
+           p_fields   TYPE string
+           p_where    TYPE string
+  CHANGING p_dataout  TYPE STANDARD TABLE.
+
+  DATA: lr_itab       TYPE REF TO data,
+        lr_wa         TYPE REF TO data,
+        lt_fields     TYPE STANDARD TABLE OF string,
+        lv_field      TYPE string,
+        lv_val        TYPE string,
+        lv_fields     TYPE string.
+
+  FIELD-SYMBOLS: <itab> TYPE STANDARD TABLE,
+                 <wa>   TYPE any,
+                 <comp> TYPE any.
+
+* 1. Separar campos por coma
+  SPLIT p_fields AT ',' INTO TABLE lt_fields.
+
+* 2. Limpiar campos vacíos y espacios en cada campo
+  LOOP AT lt_fields INTO lv_field.
+    CONDENSE lv_field NO-GAPS.
+    IF lv_field IS INITIAL.
+      DELETE lt_fields INDEX sy-tabix.
+    ENDIF.
+  ENDLOOP.
+
+* 3. Eliminar duplicados
+  DELETE ADJACENT DUPLICATES FROM lt_fields.
+
+* 4. Armar p_fields separados por espacio (para el SELECT dinámico)
+  CLEAR lv_fields.
+  LOOP AT lt_fields INTO lv_field.
+    IF lv_fields IS INITIAL.
+      lv_fields = lv_field.
+    ELSE.
+      CONCATENATE lv_fields lv_field INTO lv_fields SEPARATED BY ' '.
+    ENDIF.
+  ENDLOOP.
+  p_fields = lv_fields.
+
+* 5. Crear tabla dinámica
+  DATA: lt_fcat TYPE lvc_t_fcat,
+        ls_fcat TYPE lvc_s_fcat.
+
+DATA: ls_dd03l TYPE dd03l.
+
+LOOP AT lt_fields INTO lv_field.
+  CLEAR ls_fcat.
+  SELECT SINGLE *
+    INTO ls_dd03l
+    FROM dd03l
+    WHERE tabname = p_tabname
+      AND fieldname = lv_field
+      AND as4local = 'A'
+    .
+
+  IF sy-subrc = 0.
+    ls_fcat-fieldname  = lv_field.
+    ls_fcat-datatype   = ls_dd03l-datatype.
+    ls_fcat-intlen     = ls_dd03l-leng.
+    ls_fcat-outputlen  = ls_dd03l-leng.
+  ELSE.
+    ls_fcat-fieldname  = lv_field.
+    ls_fcat-datatype   = 'CHAR'.
+    ls_fcat-outputlen  = 100.
+  ENDIF.
+  APPEND ls_fcat TO lt_fcat.
+ENDLOOP.
+
+
+  CALL METHOD cl_alv_table_create=>create_dynamic_table
+    EXPORTING
+      it_fieldcatalog = lt_fcat
+    IMPORTING
+      ep_table        = lr_itab.
+
+  ASSIGN lr_itab->* TO <itab>.
+  CREATE DATA lr_wa LIKE LINE OF <itab>.
+  ASSIGN lr_wa->* TO <wa>.
+
+* 6. Ejecutar SELECT dinámico
+  DATA: lr_cx_sql   TYPE REF TO cx_sy_dynamic_osql_semantics,
+        lr_cx_root  TYPE REF TO cx_root,
+        l_c_message TYPE string.
+
+  TRY.
+      IF p_where IS INITIAL.
+        SELECT (p_fields)
+          FROM (p_tabname)
+          INTO TABLE <itab>.
+      ELSE.
+        SELECT (p_fields)
+          FROM (p_tabname)
+          INTO TABLE <itab>
+          WHERE (p_where).
+      ENDIF.
+    CATCH cx_sy_dynamic_osql_semantics INTO lr_cx_sql.
+      l_c_message = lr_cx_sql->if_message~get_longtext( ).
+      MESSAGE l_c_message TYPE 'E'.
+      RETURN.
+    CATCH cx_root INTO lr_cx_root.
+      l_c_message = lr_cx_root->if_message~get_longtext( ).
+      MESSAGE l_c_message TYPE 'E'.
+      RETURN.
+  ENDTRY.
+
+* 7. Descargar datos
+  PERFORM descargar_data USING lr_itab lt_fields p_tabname.
+
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* FORM descargar_data
+*---------------------------------------------------------------------*
+* Descarga datos de una tabla dinámica en un archivo txt.
+*---------------------------------------------------------------------*
+FORM descargar_data
+  USING    p_itab     TYPE REF TO data
+           p_fields   TYPE STANDARD TABLE
+           p_tabname  TYPE string.
+
+  FIELD-SYMBOLS: <itab> TYPE STANDARD TABLE,
+                 <wa>   TYPE any,
+                 <comp> TYPE any.
+
+  DATA: lv_fileout TYPE string,
+        lv_line    TYPE string,
+        lv_field   TYPE string,
+        lv_filename TYPE string,
+        lv_comp_str TYPE C LENGTH 1000.
+
+
+
+  CONCATENATE lv_fileout '/' prefijo p_tabname '.txt' INTO lv_filename.
+  DELETE DATASET lv_filename.
+
+  OPEN DATASET lv_filename FOR OUTPUT IN TEXT MODE ENCODING DEFAULT.
+  IF sy-subrc <> 0.
+    WRITE: / 'No se pudo abrir el archivo:', lv_filename.
+    RETURN.
+  ENDIF.
+
+* Escribir encabezado
+  CLEAR lv_line.
+  LOOP AT p_fields INTO lv_field.
+    IF lv_line IS INITIAL.
+      lv_line = lv_field.
+    ELSE.
+      CONCATENATE lv_line lv_field INTO lv_line SEPARATED BY '|'.
+    ENDIF.
+  ENDLOOP.
+  TRANSFER lv_line TO lv_filename.
+
+* Escribir datos
+  ASSIGN p_itab->* TO <itab>.
+
+  LOOP AT <itab> ASSIGNING <wa>.
+    CLEAR lv_line.
+    LOOP AT p_fields INTO lv_field.
+      ASSIGN COMPONENT lv_field OF STRUCTURE <wa> TO <comp>.
+      IF sy-subrc = 0.
+        CLEAR lv_comp_str.
+        WRITE <comp> TO lv_comp_str.   " Conversión universal a string
+
+        IF lv_line IS INITIAL.
+          lv_line = lv_comp_str.
+        ELSE.
+          CONCATENATE lv_line lv_comp_str INTO lv_line SEPARATED BY '|'.
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
+    TRANSFER lv_line TO lv_filename.
+  ENDLOOP.
+
+  CLOSE DATASET lv_filename.
+
+ENDFORM.
